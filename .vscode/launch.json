@@ -1,0 +1,44 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:justspeak}",
+            "name": "Debug JustSpeak",
+            "target": "JustSpeak",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug JustSpeak"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:justspeak}",
+            "name": "Release JustSpeak",
+            "target": "JustSpeak",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release JustSpeak"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:justspeak}",
+            "name": "Debug justspeak-bench",
+            "target": "justspeak-bench",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug justspeak-bench"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:justspeak}",
+            "name": "Release justspeak-bench",
+            "target": "justspeak-bench",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release justspeak-bench"
+        }
+    ]
+}

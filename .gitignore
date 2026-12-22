@@ -1,0 +1,15 @@
+# SwiftPM build products and caches
+.build/
+.swiftpm/
+
+# Assembled app and local release output
+build/
+*.dmg
+*.zip
+
+# macOS
+.DS_Store
+
+# Local editor state
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
