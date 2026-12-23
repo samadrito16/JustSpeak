@@ -75,8 +75,10 @@ public struct TextPipeline: Sendable {
         textHandling: ModeTextHandling = ModeTextHandling()
     ) async -> PipelineOutcome {
         let rulesStarted = Date()
+        let developerTerms = settings.localOnly ? context.developerTerms : []
+        let developerText = DeveloperVocabulary.apply(to: rawTranscript, terms: developerTerms)
         let rules = TextRules.applyAll(
-            rawTranscript,
+            developerText,
             outputScript: settings.outputScript,
             dictionary: dictionary,
             handling: textHandling
@@ -99,6 +101,7 @@ public struct TextPipeline: Sendable {
         var effectiveContext = context
         effectiveContext.languageMode = settings.languageMode
         effectiveContext.outputScript = settings.outputScript
+        effectiveContext.developerTerms = developerTerms
         var preferred = effectiveContext.preferredTerms
         var seen = Set(preferred.map { $0.lowercased() })
         for term in Self.preferredTerms(from: dictionary) where seen.insert(term.lowercased()).inserted {
@@ -116,9 +119,16 @@ public struct TextPipeline: Sendable {
         let hasCustomInstructions = !(context.customInstructions?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
         // Avoid forcing ScriptConverter onto custom prompt output (e.g. Banglish transliteration).
         let converted = hasCustomInstructions ? cleanup.text : ScriptConverter.apply(settings.outputScript, to: cleanup.text)
+        let normalized = TextRules.normalizeRomanizedSpellings(
+            converted,
+            language: settings.languageMode,
+            outputScript: settings.outputScript,
+            rules: settings.romanizationRules
+        )
+        let finalSpelling = DeveloperVocabulary.apply(to: normalized, terms: developerTerms)
         let final = textHandling.smartSpacing.resolved(default: true)
-            ? TextRules.tidyWhitespace(converted)
-            : converted.trimmingCharacters(in: .whitespacesAndNewlines)
+            ? TextRules.tidyWhitespace(finalSpelling)
+            : finalSpelling.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return PipelineOutcome(
             rawTranscript: rawTranscript,

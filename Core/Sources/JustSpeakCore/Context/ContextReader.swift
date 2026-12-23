@@ -14,6 +14,7 @@ public struct FocusContext: Sendable, Equatable {
     public let windowContents: String?
     public let clipboardText: String?
     public let browserURL: String?
+    public let developerTerms: [String]
     public let tone: Tone
     public let accessibilityTrusted: Bool
     public let secureInputEnabled: Bool
@@ -29,6 +30,7 @@ public struct FocusContext: Sendable, Equatable {
         windowContents: String? = nil,
         clipboardText: String? = nil,
         browserURL: String? = nil,
+        developerTerms: [String] = [],
         tone: Tone = .neutral,
         accessibilityTrusted: Bool = true,
         secureInputEnabled: Bool = false,
@@ -43,6 +45,7 @@ public struct FocusContext: Sendable, Equatable {
         self.windowContents = windowContents
         self.clipboardText = clipboardText
         self.browserURL = browserURL
+        self.developerTerms = developerTerms
         self.tone = tone
         self.accessibilityTrusted = accessibilityTrusted
         self.secureInputEnabled = secureInputEnabled
@@ -223,7 +226,8 @@ public enum ContextReader {
     /// off a pre-flight safety snapshot. Never reads text when `safety.blockReason != nil`.
     public static func captureDetails(
         from safety: FocusSafetySnapshot,
-        options: ModeContextSettings = ModeContextSettings()
+        options: ModeContextSettings = ModeContextSettings(),
+        includeDeveloperVocabulary: Bool = false
     ) -> FocusContext {
         func base(
             windowTitle: String? = nil,
@@ -232,6 +236,7 @@ public enum ContextReader {
             windowContents: String? = nil,
             clipboardText: String? = nil,
             browserURL: String? = nil,
+            developerTerms: [String] = [],
             secureField: Bool = safety.isSecureField
         ) -> FocusContext {
             let tone = options.includeActiveAppName
@@ -246,6 +251,7 @@ public enum ContextReader {
                 windowContents: windowContents,
                 clipboardText: clipboardText,
                 browserURL: browserURL,
+                developerTerms: developerTerms,
                 tone: tone,
                 accessibilityTrusted: safety.accessibilityTrusted,
                 secureInputEnabled: safety.secureInputEnabled,
@@ -290,6 +296,10 @@ public enum ContextReader {
             return base(windowTitle: windowTitle, secureField: true)
         }
 
+        let developerTerms = includeDeveloperVocabulary && DeveloperVocabulary.supports(bundleID: safety.bundleID)
+            ? readDeveloperVocabulary(window: focusedWindowElement, title: windowTitle, focused: focused)
+            : []
+
         var selected: String?
         var surrounding: String?
         if options.includeCursorContext {
@@ -320,8 +330,75 @@ public enum ContextReader {
             surrounding: surrounding,
             windowContents: windowContents,
             clipboardText: clipboardText,
-            browserURL: browserURL
+            browserURL: browserURL,
+            developerTerms: developerTerms
         )
+    }
+
+    private static func readDeveloperVocabulary(window: AXUIElement?, title: String?, focused: AXUIElement) -> [String] {
+        guard !Task.isCancelled, !IsSecureEventInputEnabled() else { return [] }
+        let deadline = DispatchTime.now() + .milliseconds(160)
+        if let window { AXUIElementSetMessagingTimeout(window, 0.025) }
+        AXUIElementSetMessagingTimeout(focused, 0.04)
+        defer {
+            if let window { AXUIElementSetMessagingTimeout(window, axTimeout) }
+            AXUIElementSetMessagingTimeout(focused, axTimeout)
+        }
+        var snippets = title.map { [String($0.prefix(512))] } ?? []
+        if let window, let doc = attribute(window, kAXDocumentAttribute) as? String,
+           let url = URL(string: doc), url.isFileURL {
+            snippets.insert(url.lastPathComponent, at: 0)
+        }
+        var foundVisibleText = false
+        var visibleRange = CFRange()
+        if let range = attribute(focused, kAXVisibleCharacterRangeAttribute),
+           CFGetTypeID(range) == AXValueGetTypeID(),
+           AXValueGetValue(range as! AXValue, .cfRange, &visibleRange),
+           visibleRange.location >= 0, visibleRange.length > 0,
+           visibleRange.location <= Int.max - visibleRange.length {
+            let length = min(3500, visibleRange.length)
+            var tail = CFRange(location: visibleRange.location + visibleRange.length - length, length: length)
+            var text: CFTypeRef?
+            if let boundedRange = AXValueCreate(.cfRange, &tail),
+               AXUIElementCopyParameterizedAttributeValue(
+                   focused, kAXStringForRangeParameterizedAttribute as CFString, boundedRange, &text
+               ) == .success, let text = text as? String {
+                snippets.append(String(text.suffix(3500)))
+                foundVisibleText = !text.isEmpty
+            }
+        }
+        if !foundVisibleText, DispatchTime.now() < deadline,
+           let role = attribute(focused, kAXRoleAttribute) as? String, role == kAXTextAreaRole as String,
+           let value = attribute(focused, kAXValueAttribute) as? String {
+            snippets.append(String(value.suffix(3500)))
+        }
+        if DispatchTime.now() < deadline, let window {
+            // Walk labels in the focused window only. Never collect values from arbitrary text fields.
+            var queue = [window]
+            var index = 0
+            while index < queue.count, index < 55, DispatchTime.now() < deadline, !Task.isCancelled {
+                let node = queue[index]
+                index += 1
+                AXUIElementSetMessagingTimeout(node, 0.025)
+                let role = attribute(node, kAXRoleAttribute) as? String
+                let subrole = attribute(node, kAXSubroleAttribute) as? String
+                if subrole == "AXSecureTextField" || role == "AXSecureTextField" || role == "AXSecureTextArea" {
+                    continue
+                }
+                if let label = (attribute(node, kAXTitleAttribute) ?? attribute(node, kAXDescriptionAttribute)) as? String {
+                    snippets.append(String(label.prefix(256)))
+                }
+                if role == kAXStaticTextRole as String, let value = attribute(node, kAXValueAttribute) as? String {
+                    snippets.append(String(value.prefix(256)))
+                }
+                if queue.count < 80,
+                   let children = (attribute(node, kAXVisibleChildrenAttribute) ?? attribute(node, kAXChildrenAttribute)) as? [AXUIElement] {
+                    queue.append(contentsOf: children.prefix(min(24, 80 - queue.count)))
+                }
+            }
+        }
+        guard !Task.isCancelled, !IsSecureEventInputEnabled() else { return [] }
+        return DeveloperVocabulary.extract(from: snippets)
     }
 
     public static func capture(options: ModeContextSettings = ModeContextSettings()) -> FocusContext {

@@ -127,13 +127,13 @@ private struct GeneralSettingsTab: View {
                     }
                 }
                 routingStatus
-                Picker("Language", selection: $model.settings.languageMode) {
+                Picker("Default language", selection: $model.settings.languageMode) {
                     ForEach(LanguageMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
                     }
                 }
                 if model.settings.languageMode != .english {
-                    Picker("Output script", selection: $model.settings.outputScript) {
+                    Picker("Default output script", selection: $model.settings.outputScript) {
                         ForEach(OutputScript.allCases) { script in
                             Text(script.displayName).tag(script)
                         }
@@ -143,6 +143,9 @@ private struct GeneralSettingsTab: View {
                 subtitle(model.settings.localOnly
                     ? "On-device only. Cloud speech and cloud cleanup are disabled."
                     : "Allows configured cloud engines and cloud AI cleanup.")
+                Toggle("Local IDE Developer Mode", isOn: $model.settings.localDeveloperMode)
+                    .disabled(!model.settings.localOnly)
+                subtitle("With Local-only mode on, use filenames and identifiers from supported editors and terminals to improve dictation.")
             }
 
             Section("Audio & Insertion") {
@@ -151,11 +154,16 @@ private struct GeneralSettingsTab: View {
                         Text(preference.displayName).tag(preference)
                     }
                 }
-                Picker("Keep mic warm", selection: $model.settings.keepMicWarmSeconds) {
-                    Text("Off").tag(0.0)
-                    Text("2 seconds").tag(2.0)
-                    Text("4 seconds").tag(4.0)
-                    Text("8 seconds").tag(8.0)
+                Toggle("Lower other audio while recording", isOn: $model.settings.duckOtherAudio)
+                if model.settings.duckOtherAudio {
+                    subtitle("Playback volume returns when recording ends. The microphone doesn't stay warm in this mode.")
+                } else {
+                    Picker("Keep mic warm", selection: $model.settings.keepMicWarmSeconds) {
+                        Text("Off").tag(0.0)
+                        Text("2 seconds").tag(2.0)
+                        Text("4 seconds").tag(4.0)
+                        Text("8 seconds").tag(8.0)
+                    }
                 }
                 Picker("Insert text via", selection: $model.settings.insertionMethod) {
                     ForEach(InsertionMethod.allCases) { method in
@@ -163,6 +171,9 @@ private struct GeneralSettingsTab: View {
                     }
                 }
             }
+
+            AppDictationOutputSettings()
+            RomanizedSpellingSettings()
 
             Section("Word Replacements") {
                 HStack(spacing: 8) {
@@ -211,6 +222,107 @@ private struct GeneralSettingsTab: View {
             .font(.caption)
             .foregroundStyle(model.routingPreview.isBlocked ? Color.red : Color.secondary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct AppDictationOutputSettings: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Section("Output by App") {
+            subtitle("JustSpeak uses the saved language and script when you start dictating in that app.")
+
+            let saved = model.settings.appDictationPreferences
+            let bundleIDs = saved.keys.sorted {
+                let lhs = saved[$0]?.appName ?? $0
+                let rhs = saved[$1]?.appName ?? $1
+                return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+            }
+            ForEach(bundleIDs, id: \.self) { bundleID in
+                if let preference = saved[bundleID] {
+                    HStack {
+                        Picker(preference.appName, selection: Binding(
+                            get: { model.settings.appDictationOutput(for: bundleID) ?? preference.output },
+                            set: { setOutput($0, bundleID: bundleID, name: preference.appName) }
+                        )) {
+                            ForEach(AppDictationOutput.allCases) { output in
+                                Text(output.displayName).tag(output)
+                            }
+                        }
+                        .help(bundleID)
+                        Button("Remove", role: .destructive) {
+                            setOutput(nil, bundleID: bundleID, name: preference.appName)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Use default output for \(preference.appName)")
+                    }
+                }
+            }
+
+            Menu("Add App", systemImage: "plus") {
+                let available = model.appOutputCandidates.filter {
+                    model.settings.appDictationOutput(for: $0.bundleID) == nil
+                }
+                if available.isEmpty {
+                    Text("No other apps found")
+                }
+                ForEach(available) { app in
+                    Menu(app.appName) {
+                        ForEach(AppDictationOutput.allCases) { output in
+                            Button(output.displayName) {
+                                setOutput(output, bundleID: app.bundleID, name: app.appName)
+                            }
+                        }
+                    }
+                }
+            }
+            .fixedSize()
+        }
+        .onAppear { model.appOutputCandidates = model.installedApplicationsForTriggers() }
+    }
+
+    private func setOutput(_ output: AppDictationOutput?, bundleID: String, name: String) {
+        model.settings.setAppDictationOutput(output, bundleID: bundleID, appName: name)
+    }
+}
+
+private struct RomanizedSpellingSettings: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Section("Romanized Spellings") {
+            subtitle("For Hinglish and Benglish with English letters. Enter comma-separated spellings of one word, then choose how to write it.")
+            ForEach($model.settings.romanizationRules) { $rule in
+                HStack(spacing: 8) {
+                    Picker("Rule language", selection: $rule.language) {
+                        Text("Hinglish").tag(LanguageMode.hinglish)
+                        Text("Benglish").tag(LanguageMode.benglish)
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+
+                    TextField("Spelling variants", text: $rule.variants,
+                              prompt: Text(rule.language == .benglish ? "bhalo, valo" : "bhai, bha'i"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                    Image(systemName: "arrow.right")
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                    TextField("Preferred spelling", text: $rule.preferredSpelling, prompt: Text("Write as"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                    Button("Remove", role: .destructive) {
+                        let id = rule.id
+                        model.settings.romanizationRules.removeAll { $0.id == id }
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            Button("Add Spelling Rule", systemImage: "plus") {
+                let language: LanguageMode = model.settings.languageMode == .benglish ? .benglish : .hinglish
+                model.settings.romanizationRules.append(.init(language: language))
+            }
+        }
     }
 }
 

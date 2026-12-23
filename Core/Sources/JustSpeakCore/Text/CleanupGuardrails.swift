@@ -8,6 +8,7 @@ public struct GuardrailOptions: Equatable, Sendable {
     public var checkNegations: Bool
     public var checkProtectedTokens: Bool
     public var enforceLanguageScript: Bool
+    public var allowSpokenRepairs: Bool
 
     public init(
         minLengthRatio: Double = 0.55,
@@ -15,7 +16,8 @@ public struct GuardrailOptions: Equatable, Sendable {
         checkNumbers: Bool = true,
         checkNegations: Bool = true,
         checkProtectedTokens: Bool = true,
-        enforceLanguageScript: Bool = true
+        enforceLanguageScript: Bool = true,
+        allowSpokenRepairs: Bool = false
     ) {
         self.minLengthRatio = minLengthRatio
         self.maxLengthRatio = maxLengthRatio
@@ -23,9 +25,10 @@ public struct GuardrailOptions: Equatable, Sendable {
         self.checkNegations = checkNegations
         self.checkProtectedTokens = checkProtectedTokens
         self.enforceLanguageScript = enforceLanguageScript
+        self.allowSpokenRepairs = allowSpokenRepairs
     }
 
-    public static let cleanup = GuardrailOptions()
+    public static let cleanup = GuardrailOptions(allowSpokenRepairs: true)
     public static let transform = GuardrailOptions(minLengthRatio: 0.35, maxLengthRatio: 2.0)
     public static let translate = GuardrailOptions(
         minLengthRatio: 0.3,
@@ -68,36 +71,68 @@ public enum CleanupGuardrails {
         if trimmedRaw == trimmedCleaned { return .accepted(trimmedCleaned) }
         guard !trimmedRaw.isEmpty else { return .accepted(trimmedCleaned) }
 
+        let rejection = rejectionReason(
+            raw: trimmedRaw, cleaned: trimmedCleaned, languageMode: languageMode,
+            outputScript: outputScript, preferredTerms: preferredTerms, options: options
+        )
+        guard let rejection else { return .accepted(trimmedCleaned) }
+
+        // Only relax checks for words explicitly superseded in the transcript. A repaired
+        // candidate must still contain the surviving words in order, not a paraphrase or guess.
+        if options.allowSpokenRepairs,
+           let repaired = spokenRepairBaseline(trimmedRaw),
+           repairSignature(repaired) == repairSignature(trimmedCleaned) {
+            let retainedTerms = preferredTerms.filter {
+                contains(term: $0, in: repaired) || !contains(term: $0, in: trimmedRaw)
+            }
+            if rejectionReason(
+                raw: repaired, cleaned: trimmedCleaned, languageMode: languageMode,
+                outputScript: outputScript, preferredTerms: retainedTerms, options: options
+            ) == nil {
+                return .accepted(trimmedCleaned)
+            }
+        }
+        return .rejected(rejection)
+    }
+
+    private static func rejectionReason(
+        raw trimmedRaw: String,
+        cleaned trimmedCleaned: String,
+        languageMode: LanguageMode,
+        outputScript: OutputScript,
+        preferredTerms: [String],
+        options: GuardrailOptions
+    ) -> String? {
         let rawLength = nonWhitespaceCount(trimmedRaw)
         let cleanedLength = nonWhitespaceCount(trimmedCleaned)
-        guard cleanedLength > 0 else { return .rejected("empty") }
+        guard cleanedLength > 0 else { return "empty" }
 
         // Very short transcripts get a little extra room so a one-word answer can gain punctuation.
         let shortAllowance = Double(min(rawLength, 16))
         let minLength = max(1.0, Double(rawLength) * options.minLengthRatio)
         let maxLength = max(Double(rawLength) * options.maxLengthRatio, Double(rawLength) + shortAllowance * 0.5)
         if Double(cleanedLength) < minLength || Double(cleanedLength) > maxLength {
-            return .rejected("length-ratio")
+            return "length-ratio"
         }
 
         if options.checkNumbers {
             let rawNumbers = extractNumbers(trimmedRaw)
             let cleanedNumbers = extractNumbers(trimmedCleaned)
             if rawNumbers != cleanedNumbers {
-                return .rejected("numbers-changed")
+                return "numbers-changed"
             }
         }
 
         if options.checkNegations {
             if negationCounts(trimmedRaw) != negationCounts(trimmedCleaned) {
-                return .rejected("negations-changed")
+                return "negations-changed"
             }
         }
 
         if options.checkProtectedTokens {
             let terms = protectedTerms(raw: trimmedRaw, preferredTerms: preferredTerms)
             if terms.contains(where: { !contains(term: $0, in: trimmedCleaned) }) {
-                return .rejected("protected-terms-changed")
+                return "protected-terms-changed"
             }
         }
 
@@ -106,9 +141,9 @@ public enum CleanupGuardrails {
             let cleanedHasIndic = ScriptConverter.containsIndicScript(trimmedCleaned)
             switch outputScript {
             case .latin:
-                if cleanedHasIndic { return .rejected("script-changed") }
+                if cleanedHasIndic { return "script-changed" }
             case .native:
-                if rawHasIndic != cleanedHasIndic { return .rejected("script-changed") }
+                if rawHasIndic != cleanedHasIndic { return "script-changed" }
             }
             if languageMode == .english {
                 // English mode must not drift into another language, but allow editing text that
@@ -116,18 +151,75 @@ public enum CleanupGuardrails {
                 let rawForeign = foreignLetterRatio(trimmedRaw)
                 let cleanedForeign = foreignLetterRatio(trimmedCleaned)
                 if cleanedForeign > 0.35 && cleanedForeign > rawForeign + 0.25 {
-                    return .rejected("language-changed")
+                    return "language-changed"
                 }
             }
             if languageMode == .hinglish {
                 // Hinglish may be written in either script, but Bengali script is a different language.
                 if rawHasIndic && ScriptConverter.containsBengali(trimmedCleaned) && !ScriptConverter.containsDevanagari(trimmedCleaned) && ScriptConverter.containsDevanagari(trimmedRaw) {
-                    return .rejected("language-changed")
+                    return "language-changed"
                 }
             }
         }
 
-        return .accepted(trimmedCleaned)
+        return nil
+    }
+
+    // MARK: Explicit spoken repairs
+
+    private static let repairNumber = #"[-+−]?\d+(?:[.,:/-]\d+)*"#
+    private static let repairName = #"\p{Lu}[\p{L}\p{M}]+"#
+    private static let repairCue = #"[ \t]*(?:[,;—–][ \t]*)?(?<![\p{L}\p{N}_])(?:actually(?:[, \t]+make[ \t]+it)?|wait[, \t—–]+no(?:[, \t]+make[ \t]+it)?|scratch[ \t]+that|sorry[, \t]+make[ \t]+it)[, \t:—–]+"#
+    // Case-insensitivity is limited to spoken cues, not the proper-name slots.
+    private static let repairPatterns: [(regex: NSRegularExpression, template: String)] = {
+        let slotRepairs = [repairNumber, repairName].flatMap { atom in
+            let start = #"(?<![\p{L}\p{M}\p{N}_@#.+−:/-])"#
+            let end = #"(?![\p{L}\p{M}\p{N}_@#/'’]|[.,:/-]\d)"#
+            let cue = "(?>(?i:" + repairCue + "))"
+            let clause = #"(?<![\p{L}\p{M}\p{N}_])([\p{L}\p{M}]+(?:[ \t]+[\p{L}\p{M}]+){0,3})[ \t]+"#
+            return [
+                // "meet at 5, actually meet at 6:30"
+                (try! NSRegularExpression(pattern: clause + atom + cue + #"(?i:\1)[ \t]+("# + atom + ")" + end), "$1 $2"),
+                // "meet at 5, actually make it 6:30"; "invite Rohan, wait no, Priya"
+                (try! NSRegularExpression(pattern: start + atom + cue + "(" + atom + ")" + end), "$1"),
+            ]
+        }
+        // "Keep the note. Email Rohan. Scratch that, text Priya." Drop only
+        // the immediately preceding sentence, and require a spoken replacement.
+        let sentenceRestart = try! NSRegularExpression(
+            pattern: #"(\A|[.!?;][ \t]+|\n+)[^.!?;\n]+[.!?;][ \t\n]+(?i:scratch[ \t]+that)[,.!: \t—–]+(?=[\p{L}]+[ \t]+[\p{L}\p{N}])"#
+        )
+        return slotRepairs + [(sentenceRestart, "$1")]
+    }()
+
+    /// Build a comparison baseline from the transcript alone. Keep the repair local:
+    /// only an adjacent value or an explicitly scratched sentence can be superseded.
+    static func spokenRepairBaseline(_ text: String) -> String? {
+        var current = text
+        while true {
+            let range = NSRange(current.startIndex..., in: current)
+            // Apply the earliest repair first; each edit removes its cue, so chained
+            // repairs are handled in spoken order without treating a later cue as global.
+            let first = repairPatterns.compactMap { rule in
+                rule.regex.firstMatch(in: current, range: range).map { (rule, $0) }
+            }.min { $0.1.range.location < $1.1.range.location }
+            guard let (rule, match) = first, let edit = Range(match.range, in: current) else { break }
+            let replacement = rule.regex.replacementString(for: match, in: current, offset: 0, template: rule.template)
+            current.replaceSubrange(edit, with: replacement)
+        }
+        return current == text ? nil : current
+    }
+
+    private static let repairTokens = try! NSRegularExpression(
+        pattern: repairNumber + #"|[\p{L}\p{M}\p{N}_]+(?:['’][\p{L}\p{M}]+)*|[@#$%+=<>/&−-]"#
+    )
+
+    private static func repairSignature(_ text: String) -> [String] {
+        let normalized = expandNegationContractions(TextRules.removeFillers(text).lowercased())
+        let ns = normalized as NSString
+        return repairTokens.matches(in: normalized, range: NSRange(location: 0, length: ns.length)).map {
+            ns.substring(with: $0.range).replacingOccurrences(of: ",", with: "")
+        }
     }
 
     // MARK: Metrics

@@ -9,6 +9,7 @@ final class IndicatorModel: ObservableObject {
     @Published var dictationHotkeyName: String = HotkeyTrigger.rightOption.displayName
     @Published var commandHotkeyName: String = HotkeyTrigger.rightCommand.displayName
     @Published var usesAICleanup: Bool = false
+    @Published var partialTranscript: String = ""
 }
 
 /// The floating, click-through indicator shown near the bottom of the screen while listening or processing.
@@ -30,6 +31,10 @@ final class IndicatorPanelController {
 
     func updateEngine(_ engine: String?) {
         model.engine = engine
+    }
+
+    func updatePartial(_ text: String) {
+        model.partialTranscript = text
     }
 
     func updateHotkeys(dictation: String, command: String) {
@@ -124,7 +129,7 @@ struct IndicatorView: View {
         case .starting(let mode):
             return mode == .dictation ? "Opening the microphone" : "Opening the microphone for a command"
         case .listening(let mode):
-            return mode == .dictation ? "Release \(model.dictationHotkeyName) to insert" : "Release \(model.commandHotkeyName) to run"
+            return mode == .dictation ? "Release \(model.dictationHotkeyName) · double-tap for hands-free · Esc cancels" : "Release \(model.commandHotkeyName) · Esc cancels"
         case .processing(let mode):
             if mode == .dictation {
                 return model.usesAICleanup
@@ -188,6 +193,13 @@ struct IndicatorView: View {
                     Text(subtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if isListening && !model.partialTranscript.isEmpty {
+                    Text(model.partialTranscript)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.82))
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }

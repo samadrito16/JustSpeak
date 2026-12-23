@@ -328,6 +328,8 @@ public final class HotkeyMonitor {
     public var onModeDown: ((UUID) -> Void)?
     public var onModeUp: ((UUID) -> Void)?
     public var onModeCancel: ((UUID) -> Void)?
+    public var onEscape: (() -> Void)?
+    public var shouldCancelEscape: (() -> Bool)?
     /// Set true while the Settings shortcut recorder is capturing a new combo.
     public var isPaused = false
 
@@ -371,6 +373,10 @@ public final class HotkeyMonitor {
     @discardableResult
     private func receive(_ event: NSEvent) -> Bool {
         guard !isPaused else { return false }
+        if event.type == .keyDown, event.keyCode == 53, shouldCancelEscape?() == true {
+            onEscape?()
+            return true
+        }
         let hotkeyEvent: HotkeyEvent?
         switch event.type {
         case .flagsChanged:

@@ -56,6 +56,7 @@ public final class DictationCoordinator {
     public var onFallback: ((_ title: String, _ text: String) -> Void)?
     /// Reports which speech engine handled the current/last utterance (for the menu and indicator).
     public var onEngineResolved: ((RoutingDecision) -> Void)?
+    public var onPartialTranscript: ((String) -> Void)?
 
     public let audio: AudioCapture
     public let router: EngineRouter
@@ -79,6 +80,7 @@ public final class DictationCoordinator {
     private var processingID: UUID?
     private var activeMode: HotkeyMode?
     private var activeDictationMode: DictationMode?
+    private var activeOutput: (language: LanguageMode, script: OutputScript)?
     private var activeStartedAt: Date?
     private var activeKeyUpAt: Date?
     private var activeFirstAudioAt: Date?
@@ -91,6 +93,9 @@ public final class DictationCoordinator {
     private var samples: [Float] = []
     private var speechTask: Task<Transcript, Error>?
     private var activeSession: (any SpeechSession)?
+    private var partialTask: Task<Void, Never>?
+    private var pendingReleaseTask: Task<Void, Never>?
+    private var handsFree = false
 
     private struct BlockedContextError: Error {
         let reason: String
@@ -194,6 +199,20 @@ public final class DictationCoordinator {
     // MARK: Hotkey entry points
 
     public func handleKeyDown(mode: HotkeyMode, modeID: UUID? = nil) {
+        if activeID != nil, processingID == nil, activeMode == mode,
+           modeID == nil || activeDictationMode?.id == modeID {
+            if pendingReleaseTask != nil {
+                pendingReleaseTask?.cancel()
+                pendingReleaseTask = nil
+                handsFree = true
+                onPartialTranscript?("")
+                return
+            }
+            if handsFree {
+                finishRecording(mode: mode)
+                return
+            }
+        }
         guard activeID == nil, processingID == nil else {
             Log.app.info("Ignoring key-down; an utterance is already in progress")
             return
@@ -208,7 +227,9 @@ public final class DictationCoordinator {
 
         let id = UUID()
         let now = Date()
-        let currentSettings = settings
+        let currentSettings = mode == .dictation
+            ? settings.resolvingDictationOutput(for: safety.bundleID)
+            : settings
         let resolvedDictationMode = (mode == .dictation)
             ? currentSettings.resolvedMode(explicitModeID: modeID, frontmostBundleID: safety.bundleID)
             : DictationMode.makeDefault(shortcut: currentSettings.dictationHotkey)
@@ -219,13 +240,17 @@ public final class DictationCoordinator {
         let dictionary = (try? database.fetchDictionary()) ?? []
 
         // Read window title, selection, and mode-enabled context off-main concurrently while audio starts.
+        let includeDeveloperVocabulary = mode == .dictation && currentSettings.localOnly && currentSettings.localDeveloperMode
         let contextTask = Task.detached(priority: .userInitiated) {
-            ContextReader.captureDetails(from: safety, options: contextOptions)
+            ContextReader.captureDetails(
+                from: safety, options: contextOptions, includeDeveloperVocabulary: includeDeveloperVocabulary
+            )
         }
 
         activeID = id
         activeMode = mode
         activeDictationMode = resolvedDictationMode
+        activeOutput = (currentSettings.languageMode, currentSettings.outputScript)
         activeStartedAt = now
         activeKeyUpAt = nil
         activeFirstAudioAt = nil
@@ -252,7 +277,8 @@ public final class DictationCoordinator {
             let vocabulary = VocabularyExtractor.extract(
                 dictionary: dictionary,
                 selectedText: resolvedContext.selectedText,
-                surroundingText: resolvedContext.surroundingText
+                surroundingText: resolvedContext.surroundingText,
+                extras: resolvedContext.developerTerms
             )
             let routed = try await router.makeSession(
                 settings: currentSettings,
@@ -283,7 +309,10 @@ public final class DictationCoordinator {
         state = .starting(mode)
 
         do {
-            try audio.start(preferBuiltIn: currentSettings.microphonePreference == .builtInPreferred)
+            try audio.start(
+                preferBuiltIn: currentSettings.microphonePreference == .builtInPreferred,
+                duckOtherAudio: currentSettings.duckOtherAudio
+            )
         } catch {
             Log.audio.error("Microphone start failed: \(error.localizedDescription, privacy: .public)")
             cancelActiveSilently()
@@ -293,6 +322,28 @@ public final class DictationCoordinator {
 
     public func handleKeyUp(mode: HotkeyMode) {
         guard let id = activeID, processingID == nil, activeMode == mode, activeKeyUpAt == nil else { return }
+        if handsFree { return }
+        // Only a short dictation tap can be the first half of a double-tap.
+        // A normal hold or command ends immediately so playback can resume.
+        guard mode == .dictation, let startedAt = activeStartedAt,
+              Date().timeIntervalSince(startedAt) <= 0.25 else {
+            finishRecording(mode: mode)
+            return
+        }
+        pendingReleaseTask?.cancel()
+        pendingReleaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 330_000_000)
+            guard !Task.isCancelled, let self, self.activeID == id else { return }
+            self.pendingReleaseTask = nil
+            self.finishRecording(mode: mode)
+        }
+    }
+
+    private func finishRecording(mode: HotkeyMode) {
+        guard let id = activeID, processingID == nil, activeMode == mode, activeKeyUpAt == nil else { return }
+        pendingReleaseTask?.cancel()
+        pendingReleaseTask = nil
+        handsFree = false
         let keyUpAt = Date()
         activeKeyUpAt = keyUpAt
         audio.stop(keepWarmSeconds: settings.keepMicWarmSeconds)
@@ -306,6 +357,7 @@ public final class DictationCoordinator {
 
         guard let startedAt = activeStartedAt,
               let resolvedContextTask = contextTask,
+              let output = activeOutput,
               let task = speechTask else {
             clearProcessing(id)
             state = .error("JustSpeak lost track of that recording. Please try again.")
@@ -327,6 +379,7 @@ public final class DictationCoordinator {
                 id: id,
                 mode: mode,
                 dictationMode: resolvedDictationMode,
+                output: output,
                 startedAt: startedAt,
                 keyUpAt: keyUpAt,
                 firstAudioAt: firstAudioAt,
@@ -345,6 +398,17 @@ public final class DictationCoordinator {
     public func handleCancel(mode: HotkeyMode) {
         guard activeID != nil, processingID == nil, activeMode == mode else { return }
         Log.app.info("Utterance cancelled by another key")
+        pendingReleaseTask?.cancel()
+        pendingReleaseTask = nil
+        cancelActiveSilently()
+        state = .idle
+    }
+
+    public func handleEscape() {
+        guard activeID != nil, processingID == nil else { return }
+        Log.app.info("Utterance cancelled with Escape")
+        pendingReleaseTask?.cancel()
+        pendingReleaseTask = nil
         cancelActiveSilently()
         state = .idle
     }
@@ -395,10 +459,22 @@ public final class DictationCoordinator {
         activeSession = routed.session
         activeDecision = routed.decision
         onEngineResolved?(routed.decision)
+        partialTask?.cancel()
+        partialTask = Task { @MainActor [weak self] in
+            for await text in routed.session.partials {
+                guard !Task.isCancelled, self?.activeID == id || self?.processingID == id else { break }
+                self?.onPartialTranscript?(text)
+            }
+        }
         return true
     }
 
     private func cancelActiveSilently() {
+        pendingReleaseTask?.cancel()
+        pendingReleaseTask = nil
+        partialTask?.cancel()
+        partialTask = nil
+        handsFree = false
         let id = activeID
         audio.stop(keepWarmSeconds: 0)
         streamFinished = true
@@ -414,6 +490,7 @@ public final class DictationCoordinator {
         if processingID == id { processingID = nil }
         activeMode = nil
         activeDictationMode = nil
+        activeOutput = nil
         activeStartedAt = nil
         activeKeyUpAt = nil
         activeFirstAudioAt = nil
@@ -429,9 +506,13 @@ public final class DictationCoordinator {
     private func clearProcessing(_ id: UUID) {
         guard processingID == id else { return }
         processingID = nil
+        partialTask?.cancel()
+        partialTask = nil
+        onPartialTranscript?("")
         activeID = nil
         activeMode = nil
         activeDictationMode = nil
+        activeOutput = nil
         activeStartedAt = nil
         activeKeyUpAt = nil
         activeFirstAudioAt = nil
@@ -451,6 +532,7 @@ public final class DictationCoordinator {
         id: UUID,
         mode: HotkeyMode,
         dictationMode: DictationMode,
+        output: (language: LanguageMode, script: OutputScript),
         startedAt: Date,
         keyUpAt: Date,
         firstAudioAt: Date?,
@@ -458,6 +540,16 @@ public final class DictationCoordinator {
         samples: [Float],
         speechTask: Task<Transcript, Error>
     ) async {
+        // Keep the starting app's output choice throughout the utterance, but use
+        // current settings for decisions such as whether cloud processing is allowed.
+        func utteranceSettings() -> AppSettings {
+            var resolved = settings
+            resolved.languageMode = output.language
+            resolved.outputScript = output.script
+            // Once local developer hints enter a capture, keep that utterance on-device.
+            if !context.developerTerms.isEmpty { resolved.localOnly = true }
+            return resolved
+        }
         let vadStarted = Date()
         let vadTask = Task { [vadGate] in
             await vadGate.hasSpeech(samples)
@@ -465,7 +557,7 @@ public final class DictationCoordinator {
 
         let dictionary = (try? database.fetchDictionary()) ?? []
         var transcript: Transcript
-        var resolvedDecision = activeDecision ?? currentDecisionFallback(settings: settings)
+        var resolvedDecision = activeDecision ?? currentDecisionFallback(settings: utteranceSettings())
         do {
             transcript = try await speechTask.value
         } catch let blocked as BlockedContextError {
@@ -485,17 +577,18 @@ public final class DictationCoordinator {
                speechDetectedBeforeFallback,
                let fallbackChoice = dictationMode.fallbackDictationModel,
                fallbackChoice != .auto,
-               router.canUseFallback(fallbackChoice, primaryDecision: resolvedDecision, settings: settings) {
+               router.canUseFallback(fallbackChoice, primaryDecision: resolvedDecision, settings: utteranceSettings()) {
                 Log.speech.info("Primary dictation failed (\(error.localizedDescription, privacy: .public)); trying fallback model \(fallbackChoice.displayName, privacy: .public)")
                 do {
                     let vocab = VocabularyExtractor.extract(
                         dictionary: dictionary,
                         selectedText: context.selectedText,
-                        surroundingText: context.surroundingText
+                        surroundingText: context.surroundingText,
+                        extras: context.developerTerms
                     )
                     let (fallbackTranscript, fallbackDecision) = try await router.transcribeBuffer(
                         samples,
-                        settings: settings,
+                        settings: utteranceSettings(),
                         choice: fallbackChoice,
                         vocabulary: vocab,
                         primaryDecision: resolvedDecision
@@ -549,28 +642,30 @@ public final class DictationCoordinator {
                 raw: raw,
                 decision: decision,
                 context: context,
-                samples: samples
+                samples: samples,
+                settings: utteranceSettings()
             )
             return
         }
 
         let cleanupContext = CleanupContext(
             tone: dictationMode.contextSettings.includeActiveAppName ? context.tone : .neutral,
-            languageMode: settings.languageMode,
-            outputScript: settings.outputScript,
+            languageMode: output.language,
+            outputScript: output.script,
             selectedText: dictationMode.contextSettings.includeCursorContext ? context.selectedText : nil,
             surroundingText: dictationMode.contextSettings.includeCursorContext ? context.surroundingText : nil,
             activeAppName: dictationMode.contextSettings.includeActiveAppName ? context.appName : nil,
             windowContents: dictationMode.contextSettings.includeActiveWindowContents ? context.windowContents : nil,
             clipboardText: dictationMode.contextSettings.includeClipboard ? context.clipboardText : nil,
             browserURL: dictationMode.contextSettings.includeActiveBrowserURL ? context.browserURL : nil,
-            customInstructions: dictationMode.hasCustomInstructions ? dictationMode.instructions : nil
+            customInstructions: dictationMode.hasCustomInstructions ? dictationMode.instructions : nil,
+            developerTerms: context.developerTerms
         )
         let pipelineStarted = Date()
         let outcome = await pipeline.process(
             rawTranscript: raw,
             context: cleanupContext,
-            settings: settings,
+            settings: utteranceSettings(),
             dictionary: dictionary,
             textModelChoice: dictationMode.textModel,
             textHandling: dictationMode.textHandling
@@ -604,8 +699,8 @@ public final class DictationCoordinator {
                 rawTranscript: raw,
                 finalText: outcome.finalText,
                 engine: decision.engine.rawValue,
-                language: transcript.language ?? settings.languageMode.rawValue,
-                languageMode: settings.languageMode.rawValue,
+                language: transcript.language ?? output.language.rawValue,
+                languageMode: output.language.rawValue,
                 appName: context.appName,
                 bundleID: context.bundleID,
                 tone: context.tone.rawValue,
@@ -737,8 +832,8 @@ public final class DictationCoordinator {
             rawTranscript: raw,
             finalText: outcome.finalText,
             engine: decision.engine.rawValue,
-            language: transcript.language ?? settings.languageMode.rawValue,
-            languageMode: settings.languageMode.rawValue,
+            language: transcript.language ?? output.language.rawValue,
+            languageMode: output.language.rawValue,
             appName: context.appName,
             bundleID: context.bundleID,
             tone: context.tone.rawValue,
@@ -781,7 +876,8 @@ public final class DictationCoordinator {
         raw: String,
         decision: RoutingDecision,
         context: FocusContext,
-        samples: [Float]
+        samples: [Float],
+        settings: AppSettings
     ) async {
         let intent = CommandParser.parse(raw)
         let audioURL = AppPaths.audioDirectory.appendingPathComponent("\(id.uuidString).wav")
@@ -876,7 +972,7 @@ public final class DictationCoordinator {
         processingID = UUID()
         let retryToken = processingID
         let startedAt = Date()
-        let currentSettings = settings
+        let currentSettings = settings.resolvingDictationOutput(for: record.bundleID)
         defer {
             if let retryToken, processingID == retryToken {
                 processingID = nil
@@ -921,6 +1017,8 @@ public final class DictationCoordinator {
                 record.rawTranscript = raw
                 record.finalText = pipelineOutcome.finalText
                 record.engine = routed.decision.engine.rawValue
+                record.language = transcript.language ?? currentSettings.languageMode.rawValue
+                record.languageMode = currentSettings.languageMode.rawValue
                 record.usedAICleanup = pipelineOutcome.usedAICleanup
                 record.cleanupSkippedReason = pipelineOutcome.cleanupSkippedReason
                 record.guardrailRejected = pipelineOutcome.guardrailRejection != nil

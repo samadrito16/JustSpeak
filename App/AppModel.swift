@@ -180,6 +180,7 @@ final class AppModel: NSObject, ObservableObject {
     @Published var showClearHistoryConfirm = false
     @Published var newDictionarySource = ""
     @Published var newDictionaryReplacement = ""
+    @Published var appOutputCandidates: [ModeAppTrigger] = []
     @Published var apiKeyDraft = ""
     @Published var customBaseURLDraft = ""
     @Published var showCustomBaseURL = false
@@ -274,6 +275,11 @@ final class AppModel: NSObject, ObservableObject {
             self.activeEngine = decision.engine.displayName
             self.indicator.updateEngine(decision.engine.displayName)
         }
+        coordinator.onPartialTranscript = { [weak self] text in
+            self?.indicator.updatePartial(text)
+        }
+        hotkeyMonitor.shouldCancelEscape = { [weak coordinator] in coordinator?.state.isActive == true }
+        hotkeyMonitor.onEscape = { [weak coordinator] in coordinator?.handleEscape() }
 
         hotkeyMonitor.onDown = { [weak self] mode in
             self?.coordinator.handleKeyDown(mode: mode)

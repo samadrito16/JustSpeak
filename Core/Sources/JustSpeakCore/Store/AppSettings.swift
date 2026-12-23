@@ -59,12 +59,49 @@ public enum MicrophonePreference: String, Codable, CaseIterable, Identifiable, S
     }
 }
 
+public enum AppDictationOutput: String, Codable, CaseIterable, Identifiable, Sendable {
+    case english
+    case hinglishLatin
+    case hinglishNative
+    case benglishLatin
+    case benglishNative
+
+    public var id: Self { self }
+
+    public var languageMode: LanguageMode {
+        switch self {
+        case .english: return .english
+        case .hinglishLatin, .hinglishNative: return .hinglish
+        case .benglishLatin, .benglishNative: return .benglish
+        }
+    }
+
+    public var script: OutputScript {
+        switch self {
+        case .hinglishLatin, .benglishLatin: return .latin
+        default: return .native
+        }
+    }
+
+    public var displayName: String {
+        self == .english ? "English" : "\(languageMode.displayName) · \(script.displayName)"
+    }
+}
+
+public struct AppDictationPreference: Codable, Equatable, Sendable {
+    public let appName: String
+    public let output: AppDictationOutput
+}
+
 /// Everything the app remembers between launches. Secrets live in the Keychain, never here.
 public struct AppSettings: Codable, Equatable, Sendable {
     public var engineSelection: SpeechEngineID = .auto
     public var languageMode: LanguageMode = .english
     public var outputScript: OutputScript = .native
+    public var romanizationRules: [RomanizationRule] = []
+    public private(set) var appDictationPreferences: [String: AppDictationPreference] = [:]
     public var localOnly: Bool = true
+    public var localDeveloperMode: Bool = true
     public var preferredCloudEngine: SpeechEngineID = .soniox
 
     public var cleanupBackend: CleanupBackend = .onDevice
@@ -84,6 +121,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public var insertionMethod: InsertionMethod = .paste
     public var microphonePreference: MicrophonePreference = .builtInPreferred
+    public var duckOtherAudio: Bool = true
     public var keepMicWarmSeconds: Double = 0
 
     public var dictationHotkey: HotkeyTrigger = .rightOption
@@ -99,7 +137,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
         engineSelection = try c.decodeIfPresent(SpeechEngineID.self, forKey: .engineSelection) ?? defaults.engineSelection
         languageMode = try c.decodeIfPresent(LanguageMode.self, forKey: .languageMode) ?? defaults.languageMode
         outputScript = try c.decodeIfPresent(OutputScript.self, forKey: .outputScript) ?? defaults.outputScript
+        romanizationRules = try c.decodeIfPresent([RomanizationRule].self, forKey: .romanizationRules) ?? defaults.romanizationRules
+        appDictationPreferences = try c.decodeIfPresent(
+            [String: AppDictationPreference].self, forKey: .appDictationPreferences
+        ) ?? defaults.appDictationPreferences
         localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly) ?? defaults.localOnly
+        localDeveloperMode = try c.decodeIfPresent(Bool.self, forKey: .localDeveloperMode) ?? defaults.localDeveloperMode
         preferredCloudEngine = try c.decodeIfPresent(SpeechEngineID.self, forKey: .preferredCloudEngine) ?? defaults.preferredCloudEngine
         cleanupBackend = try c.decodeIfPresent(CleanupBackend.self, forKey: .cleanupBackend) ?? defaults.cleanupBackend
         cleanupTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .cleanupTimeoutSeconds) ?? defaults.cleanupTimeoutSeconds
@@ -116,6 +159,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         detectedKeys = try c.decodeIfPresent([DetectedKeyInfo].self, forKey: .detectedKeys) ?? defaults.detectedKeys
         insertionMethod = try c.decodeIfPresent(InsertionMethod.self, forKey: .insertionMethod) ?? defaults.insertionMethod
         microphonePreference = try c.decodeIfPresent(MicrophonePreference.self, forKey: .microphonePreference) ?? defaults.microphonePreference
+        duckOtherAudio = try c.decodeIfPresent(Bool.self, forKey: .duckOtherAudio) ?? defaults.duckOtherAudio
         keepMicWarmSeconds = try c.decodeIfPresent(Double.self, forKey: .keepMicWarmSeconds) ?? defaults.keepMicWarmSeconds
         dictationHotkey = try c.decodeIfPresent(HotkeyTrigger.self, forKey: .dictationHotkey) ?? defaults.dictationHotkey
         if c.contains(.commandHotkey) {
@@ -134,6 +178,26 @@ public struct AppSettings: Codable, Equatable, Sendable {
         activeModeID = loadedModes.contains(where: { $0.id == decodedActive })
             ? decodedActive
             : (loadedModes.first?.id ?? DictationMode.defaultModeID)
+    }
+
+    public mutating func setAppDictationOutput(_ output: AppDictationOutput?, bundleID: String, appName: String) {
+        let key = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        appDictationPreferences[key] = output.map { AppDictationPreference(appName: appName, output: $0) }
+    }
+
+    public func appDictationOutput(for bundleID: String?) -> AppDictationOutput? {
+        guard let bundleID else { return nil }
+        let key = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return appDictationPreferences[key]?.output
+    }
+
+    public func resolvingDictationOutput(for bundleID: String?) -> AppSettings {
+        guard let output = appDictationOutput(for: bundleID) else { return self }
+        var resolved = self
+        resolved.languageMode = output.languageMode
+        resolved.outputScript = output.script
+        return resolved
     }
 
     public var activeMode: DictationMode {

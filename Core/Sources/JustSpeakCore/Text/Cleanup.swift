@@ -14,6 +14,7 @@ public struct CleanupContext: Sendable, Equatable {
     public var browserURL: String?
     public var customInstructions: String?
     public var preferredTerms: [String]
+    public var developerTerms: [String]
 
     public init(
         tone: Tone = .neutral,
@@ -26,7 +27,8 @@ public struct CleanupContext: Sendable, Equatable {
         clipboardText: String? = nil,
         browserURL: String? = nil,
         customInstructions: String? = nil,
-        preferredTerms: [String] = []
+        preferredTerms: [String] = [],
+        developerTerms: [String] = []
     ) {
         self.tone = tone
         self.languageMode = languageMode
@@ -39,6 +41,7 @@ public struct CleanupContext: Sendable, Equatable {
         self.browserURL = browserURL
         self.customInstructions = customInstructions
         self.preferredTerms = preferredTerms
+        self.developerTerms = developerTerms
     }
 }
 
@@ -56,7 +59,8 @@ public enum CleanupPrompt {
                 "Remove filler words (um, uh, er, hmm, like used as a filler), false starts, and immediate repeated words.",
                 "Fix punctuation, capitalization, and obvious speech-recognition errors.",
                 "Keep the speaker's meaning, wording, tone, and language. Never add facts, greetings, sign-offs, or details that were not spoken.",
-                "Preserve all names, numbers, dates, negations (no, not, never, don't, can't), and technical terms exactly.",
+                "Preserve all names, numbers, dates, negations (no, not, never, don't, can't), and technical terms exactly, except a value that the speaker explicitly corrects.",
+                "Resolve a clear self-correction such as 'meet at 5, actually make it 6:30' as 'Meet at 6:30.' Keep the speaker's actual replacement and all unrelated words and details. Do not guess if the correction is ambiguous.",
                 "Keep the output close in length to the input. Do not summarize or expand.",
                 "Do not translate. Do not answer questions in the transcript. If the transcript is already clean, return it unchanged.",
                 context.tone.cleanupInstruction,
@@ -73,6 +77,9 @@ public enum CleanupPrompt {
         if !context.preferredTerms.isEmpty {
             rules.append("Prefer these exact spellings when they occur in the speech: \(context.preferredTerms.prefix(30).joined(separator: ", ")).")
         }
+        if !context.developerTerms.isEmpty {
+            rules.append("The developerTerms field contains visible filenames and identifiers as spelling references only. Use an exact spelling only when the speaker clearly said that name. Never insert a reference term just because it appears in the list.")
+        }
         let system = rules.joined(separator: "\n")
 
         var payload: [String: Any] = [
@@ -80,6 +87,9 @@ public enum CleanupPrompt {
             "tone": context.tone.rawValue,
             "language": context.languageMode.rawValue,
         ]
+        if !context.developerTerms.isEmpty {
+            payload["developerTerms"] = Array(context.developerTerms.prefix(DeveloperVocabulary.limit))
+        }
         if let appName = context.activeAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty {
             payload["activeAppName"] = appName
         }
@@ -266,7 +276,10 @@ public struct CleanupManager: Sendable {
             }
         }
 
-        if !hasCustomInstructions && settings.skipCleanupForShortSentences && CleanupDecider.isShortAndClean(raw) {
+        var promptContext = context
+        if !settings.localOnly { promptContext.developerTerms = [] }
+        if !hasCustomInstructions && promptContext.developerTerms.isEmpty
+            && settings.skipCleanupForShortSentences && CleanupDecider.isShortAndClean(raw) {
             return CleanupOutcome(text: raw, skippedReason: "short-clean")
         }
 
@@ -274,7 +287,7 @@ public struct CleanupManager: Sendable {
             return CleanupOutcome(text: raw, skippedReason: unavailableReason ?? "no-cleaner")
         }
 
-        let prompt = CleanupPrompt.make(transcript: raw, context: context)
+        let prompt = CleanupPrompt.make(transcript: raw, context: promptContext)
         let wordCount = raw.split(whereSeparator: { $0.isWhitespace }).count
         let maxTokens = hasCustomInstructions
             ? min(2048, max(256, wordCount * 5 + 128))

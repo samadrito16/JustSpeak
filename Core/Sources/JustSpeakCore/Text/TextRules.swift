@@ -5,6 +5,20 @@ public struct TextRulesResult: Equatable, Sendable {
     public let dictionaryReplacements: Int
 }
 
+public struct RomanizationRule: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public var language: LanguageMode
+    public var variants: String
+    public var preferredSpelling: String
+
+    public init(language: LanguageMode, variants: String = "", preferredSpelling: String = "") {
+        self.id = UUID()
+        self.language = language
+        self.variants = variants
+        self.preferredSpelling = preferredSpelling
+    }
+}
+
 public enum TextRules {
     // MARK: Spoken line breaks
 
@@ -75,6 +89,62 @@ public enum TextRules {
             }
         }
         return TextRulesResult(text: result, dictionaryReplacements: replacements)
+    }
+
+    // MARK: Romanized spelling preferences
+
+    // Include internal apostrophes: ICU can emit "bha'i" for भाई and ভাই.
+    private static let latinWord = #"\p{Latin}[\p{Latin}\p{M}]*(?:['’]\p{Latin}[\p{Latin}\p{M}]*)*"#
+    private static let wholeLatinWord = try! NSRegularExpression(pattern: #"\A"# + latinWord + #"\z"#)
+    private static let romanizedTokens = try! NSRegularExpression(pattern: [
+        #"\x60+[^\x60]*\x60+"#,
+        #"(?i:[a-z][a-z0-9+.-]*://|www\.)[^\s<>]+"#,
+        #"[\w.+-]+@[\w.-]+\.[\p{L}]{2,}"#,
+        #"(?<![\p{L}\p{M}\p{N}_@#])((?>"# + latinWord + #"))(?![\p{L}\p{M}\p{N}_])"#,
+    ].joined(separator: "|"))
+
+    /// Applies user-selected spellings once to whole Romanized words, leaving other scripts, URLs,
+    /// email addresses, and inline code alone. Later rows win when a variant appears twice.
+    public static func normalizeRomanizedSpellings(
+        _ text: String,
+        language: LanguageMode,
+        outputScript: OutputScript,
+        rules: [RomanizationRule]
+    ) -> String {
+        guard outputScript == .latin, !language.isEnglishOnly, !text.isEmpty else { return text }
+
+        var spellings: [String: String] = [:]
+        for rule in rules where rule.language == language {
+            let preferred = rule.preferredSpelling.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isLatinWord(preferred) else { continue }
+            for variant in rule.variants.split(separator: ",") {
+                let word = variant.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isLatinWord(word) {
+                    spellings[spellingKey(word)] = preferred
+                }
+            }
+        }
+        guard !spellings.isEmpty else { return text }
+
+        let matches = romanizedTokens.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        var result = ""
+        var cursor = text.startIndex
+        for match in matches {
+            guard let range = Range(match.range(at: 1), in: text),
+                  let preferred = spellings[spellingKey(String(text[range]))] else { continue }
+            result += text[cursor..<range.lowerBound]
+            result += preferred
+            cursor = range.upperBound
+        }
+        return result + text[cursor...]
+    }
+
+    private static func isLatinWord(_ word: String) -> Bool {
+        wholeLatinWord.firstMatch(in: word, range: NSRange(word.startIndex..., in: word)) != nil
+    }
+
+    private static func spellingKey(_ word: String) -> String {
+        word.lowercased().replacingOccurrences(of: "’", with: "'")
     }
 
     // MARK: Whitespace
@@ -170,6 +240,7 @@ public enum CleanupDecider {
 
         // A remaining hesitation means rules missed something.
         if words.contains(where: { fillerWords.contains(normalizeWord($0)) }) { return true }
+        if CleanupGuardrails.spokenRepairBaseline(trimmed) != nil { return true }
 
         // Immediate repeated words are a reliable disfluency signal.
         let normalized = words.map(normalizeWord)
